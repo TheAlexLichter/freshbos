@@ -19,6 +19,17 @@ npm run update:freshbos   # brings in the latest release as one commit; fix any 
 git push                  # Workers Builds deploys it
 ```
 
+### Resolving conflicts
+
+When the update and your changes touch the same lines, `npm run update:freshbos` applies everything else, lists the conflicting files and stops without committing. For each file:
+
+- **Changed on both sides:** fix the conflict markers, then `git add` the file.
+- **Deleted by the update, changed by you** (git shows it as `deleted by them`): carry your changes over to whatever replaces it (the release notes say what), then `git rm` the file.
+
+Then `git commit --no-verify` and push. To back the update out instead, run `git reset --merge`.
+
+The updater first switches to the copy of itself that comes with the update, so fixes to it already apply. In the GitHub Action it never does that, and `FRESHBOS_UPDATER_REEXEC=1` turns it off by hand.
+
 ## If you deployed with the CLI
 
 ```sh

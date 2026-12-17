@@ -7,12 +7,15 @@
 # Works whether or not your copy shares git history with the upstream repository:
 #  - shared history (a fork or a clone): a normal merge;
 #  - no shared history (the deploy button's copy): the upstream changes since the version you
-#    started from are applied as a three-way patch, and the upstream commit is recorded in
+#    started from are three-way merged, and the upstream commit is recorded in
 #    .github/freshbos-upstream so the next update knows where it left off.
 #
 # Your own changes are kept. Exit codes: 0 updated or already up to date, 2 conflicts to resolve
-# (the conflicting files have conflict markers; fix them, then `git add` and `git commit`), 1 error.
+# (the conflicting files have conflict markers; fix them, `git add` them, or `git rm` the ones the
+# update deletes, then `git commit --no-verify`; `git reset --merge` backs the update out), 1 error.
 set -euo pipefail
+
+SELF=$(cat "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
 
 UPSTREAM_URL="${FRESHBOS_UPSTREAM_URL:-https://github.com/wesbos/freshbos.git}"
 # Update to the latest release (the newest vX.Y.Z tag). FRESHBOS_UPSTREAM_BRANCH=main follows every
@@ -25,6 +28,13 @@ else
 fi
 STATE_FILE=".github/freshbos-upstream"
 
+conflict_help() {
+  echo "The update conflicts with your changes in:" >&2
+  echo "$CONFLICTS" >&2
+  echo "Fix them and \`git add\` them (\`git rm\` the ones the update deletes, after carrying your changes over)," >&2
+  echo "then \`git commit --no-verify\`. To back the update out instead: \`git reset --merge\`." >&2
+}
+
 cd "$(git rev-parse --show-toplevel)"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -34,6 +44,15 @@ fi
 
 git fetch --quiet "$UPSTREAM_URL" "$UPSTREAM_BRANCH"
 UPSTREAM=$(git rev-parse FETCH_HEAD^{commit})
+
+# Run the updater that comes with the update, so fixes to it already apply to this update. Updaters
+# from before this hand-off are never run, so it can't step back to them. Not in GitHub Actions:
+# there it has a token that can push, and upstream code shouldn't run with it before you review the
+# pull request. Set FRESHBOS_UPDATER_REEXEC=1 to always use this copy.
+if [ -z "${FRESHBOS_UPDATER_REEXEC:-}" ] && [ -z "${GITHUB_ACTIONS:-}" ] && NEWER=$(git show "$UPSTREAM:scripts/update-freshbos.sh" 2>/dev/null) \
+  && [ "$NEWER" != "$SELF" ] && grep -q FRESHBOS_UPDATER_REEXEC <<< "$NEWER"; then
+  FRESHBOS_UPDATER_REEXEC=1 FRESHBOS_UPSTREAM_BRANCH="$UPSTREAM_BRANCH" exec bash -c "$NEWER" update-freshbos "$@"
+fi
 SHORT=$(git rev-parse --short "$UPSTREAM")
 case "$UPSTREAM_BRANCH" in v*) SHORT="$UPSTREAM_BRANCH" ;; esac
 
@@ -59,12 +78,17 @@ fi
 
 if [ -z "$BASE" ]; then
   # Shared history: a plain merge.
-  if git merge --no-edit -m "Update Freshbos to $SHORT" "$UPSTREAM"; then
+  if git merge --no-edit --no-verify -m "Update Freshbos to $SHORT" "$UPSTREAM"; then
     echo "Updated to Freshbos $SHORT."
     exit 0
   fi
-  echo "The update conflicts with your changes in:" >&2
-  git diff --name-only --diff-filter=U >&2
+  CONFLICTS=$(git diff --name-only --diff-filter=U)
+  if [ -z "$CONFLICTS" ]; then
+    git reset --quiet --merge
+    echo "Could not apply the update; nothing was changed." >&2
+    exit 1
+  fi
+  conflict_help
   exit 2
 fi
 
@@ -74,17 +98,26 @@ if [ "$BASE" = "$UPSTREAM" ]; then
 fi
 
 echo "Applying Freshbos changes $(git rev-parse --short "$BASE")..$SHORT"
+# A merge rather than a patch: a patch can't apply at all when you changed a file the update
+# deletes or renames, while a merge applies everything else and reports that file as a conflict.
+CHANGES=$(git -c user.name=Freshbos -c user.email=freshbos@localhost commit-tree "$UPSTREAM^{tree}" -p "$BASE" -m "Update Freshbos to $SHORT")
 STATUS=0
-git diff --binary "$BASE" "$UPSTREAM" -- . ":(exclude)$STATE_FILE" | git apply --3way --index --whitespace=nowarn || STATUS=$?
+git cherry-pick --no-commit "$CHANGES" > /dev/null || STATUS=$?
+CONFLICTS=$(git diff --name-only --diff-filter=U)
+if [ "$STATUS" -ne 0 ] && [ -z "$CONFLICTS" ]; then
+  git reset --quiet --merge
+  echo "Could not apply the update; nothing was changed." >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$STATE_FILE")"
 echo "$UPSTREAM" > "$STATE_FILE"
 git add "$STATE_FILE"
 
-if [ "$STATUS" -ne 0 ]; then
-  echo "The update conflicts with your changes in:" >&2
-  git diff --name-only --diff-filter=U >&2
+if [ -n "$CONFLICTS" ]; then
+  conflict_help
   exit 2
 fi
 
-git commit --quiet -m "Update Freshbos to $SHORT"
+# Your own hooks (formatters, linters) shouldn't rewrite or block the upstream changes.
+git commit --quiet --no-verify -m "Update Freshbos to $SHORT"
 echo "Updated to Freshbos $SHORT."

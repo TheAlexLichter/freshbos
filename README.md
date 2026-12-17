@@ -141,7 +141,7 @@ To update by hand (or when the action reports a conflict with your changes):
 
 ```sh
 git clone <your copy> && cd <your copy>
-npm run update:freshbos   # commits the update; fix any conflicts it lists first
+npm run update:freshbos   # commits the update, or stops at conflicts (see docs/updating.md)
 git push                  # Workers Builds deploys it
 ```
 
